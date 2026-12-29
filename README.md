@@ -1,600 +1,186 @@
-# GRCエンジニアリング 1週間ラボ
+# Automating FedRAMP 20x Evidence: From Screenshots to Machine-Readable Validation
 
-架空の会社「さくらノート株式会社」のGRCエンジニアになって、**ルールをコードにし、自動でチェックし、証拠を残す**ところまでを1週間で体験します。
+A case study of how I built and ran automated evidence collection and validation for a FedRAMP 20x Moderate authorization at a compliance automation SaaS company.
 
-- **対象**：GRCもTerraformも初めての人
-- **時間**：1日30〜60分、7日間
-- **費用**：無料プランの範囲で行う。AWSを使うのはDay 6だけ
-- **必要なもの**：GitHubアカウント、自分のAWSアカウント（Day 3で作る）
-- **完成するもの**：リスク登録簿、ルールの対応表、安全なTerraformコード、自動チェックの証拠、監査レポート
-
-知らない言葉が出てきても大丈夫です。途中の **ことばメモ** と、最後の[用語集](#用語集)で確認できます。
-
-> **ことばメモ**
-> - **GRC**：Governance（ルールを決める）、Risk（困ることを見つける）、Compliance（守っていると証明する）の3つをまとめた言葉
-> - **GRCエンジニア**：その3つを、手作業だけでなくコードや自動化を使って進める人
-
-## シナリオ
-
-さくらノートは、大学生向けのノート共有アプリを作っています。学生の名前、メールアドレス、アップロードされたノートを、AWSのS3（ファイル置き場）に保存する予定です。
-
-ところが、開発チームが急いで書いた設定には問題がありました。公開前に見つけて直し、「安全です」と証拠で説明するのがあなたの仕事です。
-
-> **ことばメモ**
-> - **AWS**：Amazonのクラウドサービス。サーバーや保存場所を、インターネット越しに借りられる
-> - **S3**：AWSのファイル置き場
-> - **バケット**：S3の中に作る、1つの大きな入れ物。フォルダのようなもの
-
-## 7日間の流れ
-
-| 日 | テーマ | やること | 成果物 | GRC |
-|---|---|---|---|---|
-| 1 | 準備 | 環境を動かし、最初のチェックを実行する | 4件FAILの画面 | |
-| 2 | リスク | 何が起きたら困るかを書く | `docs/risk-register.md` | R |
-| 3 | ルール | リスクからルールを決め、AWSアカウントを作る | `docs/control-mapping.md` | G |
-| 4 | コード | Terraformの問題を4つ直す | `terraform/main.tf` | G |
-| 5 | 証拠 | 自動チェックで証拠を残す | `evidence/` | C |
-| 6 | 本物 | AWSに作り、わざとズレを起こして見つける | 比較のメモ | C |
-| 7 | 監査 | 監査レポートを書いて発表する | `docs/audit-report.md` | C |
-
-右端の **G** はルール作り、**R** はリスク、**C** は証明を表します。
-
-## 困ったとき
-
-15分考えて進まなければ、Discordで質問してください。次の3つを書くと、答えをもらいやすくなります。
-
-1. 何日目の、どの手順か
-2. 実行したコマンド
-3. 出てきたエラーの全文（**パスワードや鍵は貼らない**）
+> All examples here are simplified and sanitized. No client names, client data, credentials, or internal systems are shown. The fetcher patterns follow the public [paramify-fetchers](https://github.com/paramify/paramify-fetchers) repo.
 
 ---
 
-## Day 1：準備と最初のチェック
+## TL;DR
 
-**ゴール**：自分の環境でチェックを動かし、問題があることを確かめる。
+- **Problem:** FedRAMP 20x expects evidence that is machine-readable and continuously checked. Screenshots and spreadsheets don't meet that bar.
+- **What I built:** read-only Python fetchers that pull live configuration from AWS, Azure, and Google Workspace; regex validators that test that evidence against requirements; a coverage CLI that shows which requirements still lack automated evidence; and an AI-assisted reviewer for every fetcher and validator pull request.
+- **Result:** evidence that explains where it came from and re-checks itself, instead of screenshots gathered once per audit.
 
-> **ことばメモ**
-> - **リポジトリ**：ファイルと変更の記録をまとめて置く場所。GitHubの中のプロジェクトのフォルダ
-> - **Codespaces**：ブラウザの中で使える、準備済みのパソコンのような環境
-> - **ターミナル**：文字でコンピューターに命令する画面
-> - **コマンド**：ターミナルに入力する命令。1行ずつコピーして、Enterキーで実行する
+---
 
-### 1. 環境を開く
+## Context: why FedRAMP 20x changes the evidence game
 
-**おすすめ：GitHub Codespaces（ブラウザだけで使える）**
+Traditional FedRAMP (Rev 5) is document-heavy: long SSPs, control narratives, and point-in-time screenshots.
 
-1. 講師から共有されたリポジトリを開き、**Use this template** → **Create a new repository** で自分のリポジトリを作る
-2. 自分のリポジトリで **Code** → **Codespaces** → **Create codespace on main** を選ぶ
-3. 数分待って、下に出てくるターミナルを使う
+FedRAMP 20x shifts the focus to **Key Security Indicators (KSIs)**: outcome-based requirements grouped into themes such as identity and access management (KSI-IAM) and monitoring, logging, and auditing (KSI-MLA). Cloud providers are expected to show that each KSI is met with **evidence that a machine can read and re-check**, ideally continuously.
 
-自分のPCで行う場合は、Git、Python 3.9以上、Terraform 1.6以上を入れてください。Windowsの人はCodespacesをおすすめします。
+That turns compliance into an engineering problem:
 
-### 2. 動くか確認する
+1. Where does the truth live? (Cloud and SaaS APIs.)
+2. How do we collect it reliably and safely?
+3. How do we prove it meets the requirement, every time, without a human eyeballing it?
 
-```bash
-terraform version
-python3 --version
+## My role
+
+Engineer on the team supporting the company's own FedRAMP 20x Moderate authorization, and later a Forward Deployed Engineer building the same kind of automation for customers.
+
+- Wrote and maintained evidence fetchers and validators
+- Built internal tooling for evidence coverage and code review
+- Worked with the 3PAO and the FedRAMP PMO on evidence questions, and drove POA&M fixes
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Cloud and SaaS APIs<br/>AWS, Azure, Google Workspace] -->|read-only credentials| B[Python fetchers]
+    B --> C[JSON evidence<br/>+ provenance metadata]
+    C --> D[Validators<br/>completeness first, then config checks]
+    D --> E[GRC platform<br/>evidence sets mapped to requirements]
+    E --> F[3PAO / FedRAMP review]
+    G[Coverage CLI] -->|reads via API| E
+    H[AI PR reviewer<br/>GitHub Actions] -->|reviews| B
+    H -->|reviews| D
 ```
 
-どちらもバージョンが表示されれば準備完了です。
-
-### 3. 設計図を読み込む
-
-> **ことばメモ**
-> - **Terraform**：クラウドに作りたいものを、コードで書いて作る道具。書いたファイルが「設計図」になる
-> - **init**：最初の準備。必要な部品をダウンロードする
-> - **plan**：何が作られるか、変わるかを先に見る。料理でいうと、作る前にレシピを確認する段階
-
-```bash
-terraform -chdir=terraform init
-terraform -chdir=terraform plan -out=tfplan
-```
-
-`Plan: 3 to add` と出れば成功です。`plan` は「これから何を作るか」を見せるだけで、**実際には何も作りません**。
-
-### 4. 最初のチェックを実行する
-
-```bash
-terraform -chdir=terraform show -json tfplan > evidence/plan.json
-python3 scripts/check.py evidence/plan.json
-```
-
-`結果: 4件中 0件 PASS` と出ます。**今日はこれで正解です。** この4つを今週直していきます。
-
-> **ことばメモ**
-> - **PASS / FAIL**：PASSはルールどおり、FAILはルールと違うという意味
-> - **JSON**：コンピューターが読みやすい形で、情報を書いたファイル。1つ目のコマンドで、planをこの形に変えている
-> - **check.py**：JSONを読み、ルールどおりか確認するPythonのプログラム
-
-**考えてみよう**：4つのFAILのうち、一番怖いと思うのはどれですか。理由も考えてみてください。
-
 ---
 
-## Day 2：リスクを書く
+## Design principles
 
-**ゴール**：「何が起きたら困るか」を、他の人にも伝わる言葉で書く。
+### 1. Read-only, least privilege
+Every fetcher runs with a dedicated read-only identity scoped to the exact APIs it needs. A fetcher can describe a configuration but can never change it. This keeps the collector itself from becoming a risk.
 
-リスクは次の式で考えます。
+### 2. Every record carries its provenance
+An auditor should be able to trace any piece of evidence back to its source without asking me. Each output includes:
 
-> **リスク = 起こりやすさ（1〜3） × 影響の大きさ（1〜3）**
+- which fetcher ran, and its code version (git commit)
+- a run ID and the collection time in UTC
+- the API that was called
+- the identity that collected it
+- a completeness status with expected vs collected counts
 
-たとえば、起こりやすさが2、影響が3なら、リスクは6点です。点数が高いものから直します。
-
-> **ことばメモ**
-> - **リスク**：これから起きるかもしれない、困ること
-> - **リスク登録簿**：見つけたリスクを並べて、点数と対応を書く表
-
-### やること
-
-1. `docs/risk-register.md` を開く
-2. R-01の記入例を読む
-3. R-02〜R-04を自分で書く
-
-表の「対応」には、次の4つから1つを選びます。
-
-| 対応 | 意味 | 自転車でたとえると |
-|---|---|---|
-| 低減 | 起こりにくくする、被害を小さくする | ヘルメットをかぶる |
-| 回避 | 原因になることをやめる | 雨の日は乗らない |
-| 移転 | 負担を他の人や会社と分ける | 保険に入る |
-| 受容 | 分かったうえで、そのまま受け入れる | 小さな傷は気にしない |
-
-ヒントは、昨日FAILになった4つです。R-01は公開設定の例なので、残りの3つを考えます。
-
-| FAIL | 考えるヒント |
-|---|---|
-| 暗号化の設定が書かれていない | 監査人に「暗号化していますか」と聞かれたら、何を見せる？ |
-| バージョニングが止まっている | 間違えてファイルを消したら、どうなる？ |
-| 必須タグがない | 問題が起きたとき、誰に連絡する？ |
-
-> **ことばメモ**
-> - **暗号化**：データを、鍵がないと読めない形に変えること
-> - **バージョニング**：ファイルの古い版を残しておく機能。上書きしたり消したりしても戻せる
-> - **タグ**：持ち主や用途を書いて付ける、名札のようなもの
-> - **監査人**：ルールが守られているかを、証拠を見て確かめる人
-
-### よい書き方
-
-- △ 「セキュリティが心配」
-- ○ 「バケットが公開されると、学生の名前とメールアドレスが外部の人に見られる」
-
-「**何が起きて、誰がどう困るか**」が入っていれば合格です。点数に唯一の正解はありません。理由を説明できることが大切です。
-
----
-
-## Day 3：ルールを決める
-
-**ゴール**：リスクを減らすルールを決め、世界で使われている基準と結びつける。
-
-このラボでは、アメリカの標準的な管理策集 **NIST SP 800-53** の番号を使います。
-
-> **ことばメモ**
-> - **管理策**：リスクを減らすための対策。英語では control（コントロール）
-> - **NIST SP 800-53**：アメリカの政府機関が作った、管理策のカタログ。番号があるので、会社や国が違っても同じ対策の話ができる
-> - **公開ブロック**：バケットが外部に公開されるのを防ぐ、S3の4つの設定
-
-| 番号 | 分野 | 簡単に言うと |
-|---|---|---|
-| AC-3 | アクセス制御 | 許可された人だけが使える |
-| SC-28 | 保存データの保護 | 保存しているデータを守る |
-| CP-9 | バックアップ | 消えても戻せる |
-| CM-6 | 構成設定 | 決めた設定にそろえる |
-
-### やること
-
-1. `docs/control-mapping.md` を開く
-2. 記入例を参考に、残り3つの行を埋める
-
-ルールは「**はい・いいえで確認できる文**」にします。
-
-- △ 「バケットを安全にする」（人によって判断が変わる）
-- ○ 「公開ブロックの4つの設定を、すべてオンにする」（誰が見ても同じ答えになる）
-
-はい・いいえで確認できるルールは、コンピューターにも確認できます。これがGRCエンジニアリングの出発点です。
-
-### Day 6の準備：AWSアカウントを作る（約15分）
-
-本人確認で時間がかかることがあるので、今日のうちに作っておきます。
-
-> **ことばメモ**
-> - **リージョン**：AWSの設備がある地域。東京、オハイオなどがあり、データはその地域に置かれる
-> - **MFA**：パスワードに加えて、スマホの確認コードなども使うサインイン方法。パスワードを盗まれても入られにくい
-> - **クレジット**：AWSの料金に使えるポイントのようなもの。クレジットカードとは別
-
-> **先に確認**
-> - **前にAWSアカウントを作ったことがある人**は、無料プランの対象外です。Day 6は6Bを選ぶか、講師に相談してください
-> - **未成年の人**は、保護者と相談してから作るか、6Bを選んでください
-> - 仕事や学校のアカウントは使わないでください
-
-1. [AWSの登録ページ](https://signin.aws.amazon.com/signup?request_type=builderId) を開く
-2. メールアドレスを入れるか、Google、Apple、GitHub、Amazonのアカウントを選ぶ
-3. 画面に沿って、名前、メールに届いた確認コード、パスワードを入れる
-4. 連絡先を入れる。**国は実際に住んでいる国を選ぶ**（この国でリージョンが決まり、後から変えられません）
-5. 支払い方法を聞かれた場合だけ入力する。聞かれない人もいます。確認のため約1ドルが一時的に保留されることがありますが、無料プランのままなら請求されません
-
-登録できたら、次の2つを行います。
-
-**リージョンを確認する**
-
-1. [AWS Settings](https://settings.aws.com) を開き、**Project** を選ぶ
-2. **Overview** の **Additional Info** で **Region** を見て、メモする
-
-日本の住所なら、東京（`ap-northeast-1`）になるはずです。
-
-**MFA（2段階認証）をオンにする**
-
-1. AWS Settingsの **Manage security and sign-in** を選ぶ
-2. **Security** のページで **Register device** を選び、認証アプリなどを登録する
-3. GoogleやGitHubなどで登録した人は、そのアカウントの2段階認証もオンにする
-
-> **押さないボタン**：**Upgrade**（有料プランへの変更）と **Activate advanced features**（高度な機能の有効化）は、このラボでは使いません。
-
-無料プランは6か月たつか、クレジットを使い切ると終わります。
-
----
-
-## Day 4：コードを直す
-
-**ゴール**：決めたルールをTerraformのコードに書く。
-
-`terraform/main.tf` を開き、`問題1`〜`問題4` を直します。**1つ直すたびにチェックを実行**して、PASSが増えるのを確認してください。
-
-### コードの読み方
-
-```hcl
-resource "aws_s3_bucket" "data" {
-  bucket = "sakura-note-data"
+```json
+{
+  "metadata": {
+    "fetcher": "google_workspace_2sv_enforcement",
+    "fetcher_version": "git:3f2c1ab",
+    "run_id": "2026-10-14T15-02-11Z-7c91",
+    "collected_at": "2026-10-14T15:02:11Z",
+    "source": "Admin SDK Directory API: users.list",
+    "collector_identity": "evidence-readonly@example.com",
+    "status": "complete",
+    "expected_count": 142,
+    "collected_count": 142
+  },
+  "summary": {
+    "users_total": 142,
+    "users_2sv_enforced": 142,
+    "users_2sv_not_enforced": 0
+  },
+  "results": [
+    { "user": "user-001@example.com", "isEnrolledIn2Sv": true, "isEnforcedIn2Sv": true }
+  ]
 }
 ```
 
-| 部分 | 意味 |
-|---|---|
-| `resource` | 「これを作る」という合図 |
-| `"aws_s3_bucket"` | 作るものの種類（S3のバケット） |
-| `"data"` | コードの中で使う呼び名 |
-| `bucket = "..."` | 設定の名前と、その値 |
-| `#` で始まる行 | 人のためのメモ。動作には影響しない |
+### 3. Completeness before correctness
+The worst evidence failure isn't a failed check. It's a check that **passes on partial data**. If an API rate-limits halfway through, a naive script returns half the users and every validator happily passes.
 
-> **ことばメモ（復習あり）**
-> - **true / false**：true は「はい（オン）」、false は「いいえ（オフ）」
-> - **PASS / FAIL**：PASSはルールどおり、FAILはルールと違う
-> - **plan**：何が作られるかを見るだけ。まだ何も作らない
+So fetchers follow pagination to the end, retry with backoff, and if they still can't finish, they **fail loudly** and mark the run `incomplete` instead of publishing partial results:
 
-### チェックの実行（毎回同じ）
+```python
+import random
+import time
 
-```bash
-terraform -chdir=terraform plan -out=tfplan
-terraform -chdir=terraform show -json tfplan > evidence/plan.json
-python3 scripts/check.py evidence/plan.json
+class IncompleteCollection(Exception):
+    pass
+
+def with_backoff(call, retries=5):
+    for attempt in range(retries):
+        try:
+            return call()
+        except RateLimited as err:  # 429 or 5xx from the API client
+            wait = getattr(err, "retry_after", None) or (2 ** attempt + random.random())
+            time.sleep(wait)
+    raise IncompleteCollection("API kept rate limiting after retries")
+
+def collect_users(client):
+    users, token = [], None
+    while True:
+        page = with_backoff(lambda: client.list_users(page_token=token, max_results=500))
+        users.extend(page.get("users", []))
+        token = page.get("nextPageToken")
+        if not token:
+            return users
 ```
 
-### 問題2（AC-3）：公開ブロック
+### 4. One check per validator
+Validators are small regex checks that run against the JSON evidence. Each one proves exactly one thing, so a failure points straight at the problem.
 
-4つの `false` を `true` に変えます。
+| Order | Validator | Regex (ECMAScript) | What it proves |
+|---|---|---|---|
+| 1 | Completeness | `"status":\s*"complete"` | The collection finished. Nothing else is trusted until this passes. |
+| 2 | Enforcement | `"users_2sv_not_enforced":\s*0\b` | No user is exempt from 2-step verification. |
 
-**復習**：公開ブロックは、バケットが外部に公開されるのを防ぐ設定です。
+Each validator also states **what it does not prove**. For example, the enforcement check proves 2SV is required, not which second factor each user picked. That keeps the evidence honest in front of an assessor.
 
-### 問題3（CP-9）：バージョニング
-
-`"Suspended"` を `"Enabled"` に変えます。
-
-**復習**：バージョニングは、ファイルの古い版を残す機能です。`Suspended` は停止中、`Enabled` は有効という意味です。
-
-### 問題1（CM-6）：必須タグ
-
-`aws_s3_bucket` の `bucket = ...` の下に追加します。`Owner` は自分の名前にしてください。
-
-**復習**：タグは名札です。`Project` は何のためか、`Environment` はどの環境か（`dev` は開発用）、`Owner` は持ち主、`DataClass` はデータの重要度（`confidential` は機密）を表します。
-
-```hcl
-  tags = {
-    Project     = "sakura-note"
-    Environment = "dev"
-    Owner       = "yourname"
-    DataClass   = "confidential"
-  }
-```
-
-### 問題4（SC-28）：暗号化
-
-ファイルの一番下に追加します。
-
-**復習**：暗号化は、データを鍵がないと読めない形に変えることです。`AES256` は、広く使われている暗号化の方式です。
-
-```hcl
-resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
-  bucket = aws_s3_bucket.data.id
-
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
-    }
-  }
-}
-```
-
-`結果: 4件中 4件 PASS` になれば完成です。
-
-> **知っておこう**：今のS3は、何も書かなくても新しいファイルを自動で暗号化します。それでもコードに書くのは、「たまたま安全」ではなく「決めて安全にしている」と証明できるからです。
-
-### 保存する
-
-> **ことばメモ**
-> - **fmt**：コードの見た目を整える
-> - **git add**：保存する変更を選ぶ
-> - **git commit**：選んだ変更を、メモを付けて記録する
-> - **git push**：記録をGitHubに送る
-
-```bash
-terraform -chdir=terraform fmt
-git add terraform/main.tf
-git commit -m "S3の設定を安全に直す"
-git push
-```
+### 5. Keep automated and attestation evidence separate
+Some requirements can't be fully proven by an API, like a training policy or a signed agreement. Those get attestation evidence in their own evidence sets, never mixed with automated checks. That way an "automated: passing" result always means what it says.
 
 ---
 
-## Day 5：証拠を残す
+## Tooling that made it scale
 
-**ゴール**：あとから誰が見ても確認できる証拠を作る。
+### Evidence coverage CLI
+A Python CLI that reads the GRC workspace through its API and reports, per requirement, whether evidence is automated, manual, or missing, plus a prioritized fix list. It answered the question leadership kept asking ("how close are we?") with a number instead of a guess.
 
-> **ことばメモ**
-> - **証拠**：「守っています」を裏づける記録。英語では evidence（エビデンス）
-> - **コンプライアンス**：決められたルールや基準を守り、それを示せること。GRCのC
+### AI-assisted PR reviewer
+A GitHub Actions workflow that uses Claude to review every fetcher and validator pull request against a checklist:
 
-### 1. 直す前と直した後の証拠を作る
+- read-only API scopes only
+- pagination and retry handling present
+- provenance fields included
+- no secrets, client names, or personal names (the repo is public)
 
-ルールを破ると本当に止まるかを確かめます。`main.tf` の `block_public_acls` を `false` に戻して、Day 4の3つのコマンドを実行してください。
+It caught issues before human review and kept quality consistent as more people contributed. API keys stay in CI secrets and never go to the model.
 
-```bash
-cp evidence/results.json evidence/results-fail.json
-```
-
-FAILを確認したら `true` に戻し、もう一度3つのコマンドを実行します。
-
-```bash
-cp evidence/results.json evidence/results-pass.json
-```
-
-### 2. 証拠を読む
-
-`evidence/results-pass.json` を開いて、次の場所を探してください。
-
-| 項目 | 何が分かるか |
-|---|---|
-| `checked_at` | いつ確認したか（世界標準時） |
-| `source_sha256` | どのファイルを確認したか。元のファイルが1文字でも変わると、値が変わる |
-| `results` | どのルールを、どう判定したか |
-
-> **ことばメモ**
-> - **SHA-256**：ファイルの中身から作る、指紋のような文字の並び。中身が同じなら、いつも同じ値になる
-> - **世界標準時**：世界共通の基準の時刻。日本時間は、これに9時間を足す
-
-**考えてみよう**：画面のスクリーンショットと比べて、このファイルのよいところは何ですか。
-
-### 3. 保存する
-
-```bash
-git add evidence/*.json
-git commit -m "チェックの証拠を追加"
-git push
-```
-
-### チャレンジ（できる人だけ）
-
-「アクセスの記録を残す（AU-3）」というルールを追加してみましょう。
-
-**ことばメモ**：**ログ**は、いつ、誰が、何をしたかの記録です。防犯カメラの録画のように、後から確認できます。
-
-1. `main.tf` にログ用のバケットと `aws_s3_bucket_logging` を追加する
-2. `scripts/check.py` に `check_logging` を書き、`CHECKS` に1行追加する
-
-ログ用のバケットもS3バケットなので、既存のチェックの対象になります。何が起きるか観察してください。
+### Vulnerability evidence pipeline
+Alongside configuration evidence, I helped build a Grype container-scanning step in CI/CD that feeds scan results into the platform, plus a CLI that normalizes severity across scanners, NVD, and GitHub Advisories and flags where they disagree.
 
 ---
 
-## Day 6：本物の環境と比べる
+## Results
 
-**ゴール**：「計画」と「実際の設定」は別物だと理解する。
-
-昨日の証拠は、**これから作る計画**を確認したものです。実際の環境が同じとは限りません。今日は本物のAWSで確かめます。
-
-> **ことばメモ（復習あり）**
-> - **plan**：何が作られるか、変わるかを見るだけ
-> - **apply**：planの内容を、本当に実行する
-> - **destroy**：Terraformで作ったものを、まとめて消す
-> - **ドリフト**：コードに書いた設定と、実際の設定がズレること
-> - **リージョン**：AWSの設備がある地域。Day 3でメモしたもの
-
-AWSアカウントを作れなかった人は **6B** に進んでください。
-
-### 6A：自分のAWSアカウントで行う
-
-> **始める前に**
-> - 鍵やパスワードをファイルやDiscordに書かない
-> - 本物の個人情報をアップロードしない（このラボではファイルを1つも入れません）
-> - 終わったら必ず `destroy` する
-
-**1. サインインする**
-
-```bash
-aws login --remote
-```
-
-表示されたURLをブラウザで開いてサインインし、自分のプロジェクトを選んで、出てきたコードをターミナルに貼ります。自分のPCの場合は `--remote` を外してください。
-
-- リージョンを聞かれたら、Day 3でメモしたリージョンを入れる
-- AIツールの設定を聞かれたら、`never` と答える（このラボでは不要）
-
-```bash
-eval "$(aws configure export-credentials --profile default --format env)"
-aws sts get-caller-identity
-```
-
-`Account` に12桁の番号が出れば成功です。この番号はDiscordに貼るときに隠しましょう。
-
-**今やったこと**：1行目は、サインインの情報をTerraformにも使えるようにしました。2行目は、AWSに「私は誰ですか」と聞いて確認しました。
-
-**2. 作る**
-
-`TF_VAR_region` はDay 3でメモしたリージョンに、`TF_VAR_suffix` は自分だけの文字（小文字、数字、ハイフン）に変えます。`export` は、このターミナルで使う値を決めておくコマンドです。
-
-```bash
-export TF_VAR_offline=false
-export TF_VAR_region=ap-northeast-1
-export TF_VAR_suffix=yourname-1225
-terraform -chdir=terraform plan -out=tfplan
-```
-
-`Plan: 4 to add` と出たら実行します。Day 5のチャレンジをした人は、もっと多くなります。
-
-```bash
-terraform -chdir=terraform apply tfplan
-```
-
-**3. AWSに直接聞く**
-
-```bash
-BUCKET=sakura-note-data-$TF_VAR_suffix
-aws s3api get-bucket-encryption --bucket $BUCKET --region $TF_VAR_region
-aws s3api get-public-access-block --bucket $BUCKET --region $TF_VAR_region
-aws s3api get-bucket-versioning --bucket $BUCKET --region $TF_VAR_region
-aws s3api get-bucket-tagging --bucket $BUCKET --region $TF_VAR_region
-```
-
-結果が `evidence/results-pass.json` と合っているか比べます。
-
-**4. わざとズレを起こす**
-
-誰かがコードを使わずに設定を変えた、という場面を作ります。
-
-```bash
-aws s3api put-bucket-versioning --bucket $BUCKET --region $TF_VAR_region --versioning-configuration Status=Suspended
-terraform -chdir=terraform plan -out=tfplan
-```
-
-`1 to change` と出て、`Suspended` を `Enabled` に戻す計画が表示されます。これが **ドリフト** です。コードがあるから、ズレに気づけます。
-
-元に戻します。
-
-```bash
-terraform -chdir=terraform apply tfplan
-aws s3api get-bucket-versioning --bucket $BUCKET --region $TF_VAR_region
-```
-
-`Enabled` に戻ったら、分かったことを `docs/audit-report.md` にメモします。
-
-**5. 片付ける（必須）**
-
-次のコマンドは、**1行だけ**で実行してください。
-
-```bash
-terraform -chdir=terraform destroy
-```
-
-`yes` と入力し、`Destroy complete!` が出たら、サインアウトします。
-
-```bash
-aws logout
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN TF_VAR_offline TF_VAR_region TF_VAR_suffix
-```
-
-最後に、`Destroy complete!` の画面をDiscordに貼ってください。
-
-### 6B：AWSアカウントを作れなかった人
-
-`samples/live-settings.json` は、さくらノートの本番環境から取り出した設定という想定の**練習用データ**です。
-
-1. `samples/live-settings.json` を開く
-2. `evidence/results-pass.json` と比べる
-3. 計画と違うところを**1つ**見つける
-4. なぜ違いが生まれたのか、理由を予想して `docs/audit-report.md` に書く
-
-コードと実際の設定のズレが **ドリフト** です。
+- Requirements that used to rely on screenshots and written narratives now have automated evidence, with validators that re-check it on every run
+- A clear view of which requirements still lacked automated evidence, turned into a prioritized fix list
+- POA&M items closed with automated evidence of the fix, not just a written statement
+- Every fetcher and validator pull request reviewed against the same checklist
 
 ---
 
-## Day 7：監査レポートと発表
+## Lessons learned
 
-**ゴール**：技術に詳しくない人にも、安全かどうかを説明する。
+1. **Evidence is a product, and the auditor is the user.** Provenance and plain-language statements mattered as much as the code.
+2. **Fail loudly.** A clearly incomplete run is better than a quietly wrong pass.
+3. **Small, single-purpose checks age better** than one clever regex that tests five things.
+4. **Public repos need guardrails.** Automating the "no client names, no secrets" review step was worth it from day one.
+5. **Not everything should be automated.** Knowing when attestation is the honest answer is part of the job.
 
-> **ことばメモ（復習あり）**
-> - **監査**：ルールが守られているかを、証拠を使って確かめること
-> - **監査レポート**：何を確認し、結果がどうだったかをまとめた文書
-> - **証拠**：「守っています」を裏づける記録。このラボでは `evidence/` のファイル
+## What I'd do next
 
-1. `docs/audit-report.md` を完成させる
-2. できればペアになり、相手のリポジトリを監査人として確認する
-3. 3分で発表する
-
-### 監査人になったら聞く質問
-
-- この結果は、いつ、何を確認したものですか
-- 計画だけでなく、実際の環境も確認しましたか
-- チェックで**確認できていない**ことは何ですか
-
-### 発表の流れ（3分）
-
-1. 一番大きなリスクは何だったか
-2. どんなルールを、どうコードにしたか
-3. 証拠を見せる
-4. まだ残っている課題
-
-監査人の3つ目の質問は特に大切です。たとえば `check.py` は、誰がバケットにアクセスできるかを確認していません。**「全部PASS」は「完全に安全」という意味ではありません。** 確認していないことを正直に言えるのが、信頼されるGRCエンジニアです。
+- Sign evidence outputs and store them in write-once storage (for example, S3 Object Lock) for stronger integrity
+- Run policy-as-code (OPA or Checkov) on Terraform plans so misconfigurations are blocked before deployment, not just detected after
+- Add drift alerts when a validator flips from passing to failing between runs
 
 ---
 
-## 完成チェックリスト
+**Related:** [Terraform Compliance-as-Code Project](https://github.com/bruceweygandt/Terraform-Compliance-as-Code-Project) · [My merged pull requests in paramify-fetchers](https://github.com/paramify/paramify-fetchers/pulls?q=is%3Apr+is%3Amerged+author%3Abruceweygandt)
 
-- [ ] リスクを4つ書いた
-- [ ] ルールを4つ、確認できる文で書いた
-- [ ] `check.py` の結果が4件ともPASSになった
-- [ ] FAILとPASSの両方の証拠を保存した
-- [ ] 計画と実際の違いを説明できる
-- [ ] 監査レポートを書いた
-- [ ] `destroy` を完了した（6Aの人）
-
-## よくあるエラー
-
-| 表示 | 直し方 |
-|---|---|
-| `No such file or directory` | リポジトリの一番上のフォルダにいるか `pwd` で確認する |
-| `Inconsistent dependency lock file` や `Missing required provider` | `terraform -chdir=terraform init` を実行する |
-| `planのJSONとして読めません` | Day 4の3つのコマンドを上から順に実行する |
-| `BucketAlreadyExists` | `TF_VAR_suffix` を別の文字に変えて、`plan` からやり直す |
-| `explicit deny` | `TF_VAR_region` が、Day 3で確認したリージョンと同じか確かめる |
-| `No valid credential sources found` | Day 6Aの手順1をもう一度行う |
-| `Saved plan is stale` | `plan` からやり直す |
-
-## 用語集
-
-| 言葉 | 簡単な意味 | 最初に出る日 |
-|---|---|---|
-| GRC | ルールを決め、リスクを見つけ、守っていると証明する仕事 | はじめに |
-| AWS | Amazonのクラウドサービス | はじめに |
-| S3 / バケット | AWSのファイル置き場 / その中の入れ物 | はじめに |
-| リポジトリ | ファイルと変更の記録をまとめて置く場所 | 1 |
-| ターミナル | 文字でコンピューターに命令する画面 | 1 |
-| Terraform | クラウドに作りたいものをコードで書く道具 | 1 |
-| plan | 何が作られるか、変わるかを先に見る | 1 |
-| JSON | コンピューターが読みやすい形のファイル | 1 |
-| PASS / FAIL | ルールどおり / ルールと違う | 1 |
-| リスク | これから起きるかもしれない、困ること | 2 |
-| 暗号化 | 鍵がないと読めない形に変えること | 2 |
-| バージョニング | ファイルの古い版を残す機能 | 2 |
-| タグ | 持ち主や用途を書く名札 | 2 |
-| 監査人 | 証拠を見て、ルールが守られているか確かめる人 | 2 |
-| 管理策 | リスクを減らすための対策 | 3 |
-| NIST SP 800-53 | アメリカの政府機関が作った管理策のカタログ | 3 |
-| 公開ブロック | バケットの公開を防ぐ4つの設定 | 3 |
-| リージョン | AWSの設備がある地域 | 3 |
-| MFA | パスワードと、もう1つの方法で本人を確認するサインイン | 3 |
-| commit / push | 変更を記録する / GitHubに送る | 4 |
-| 証拠 | 「守っています」を裏づける記録 | 5 |
-| コンプライアンス | ルールや基準を守り、それを示せること | 5 |
-| SHA-256 | ファイルの指紋のような値 | 5 |
-| ログ | いつ、誰が、何をしたかの記録 | 5 |
-| apply | planの内容を本当に実行する | 6 |
-| ドリフト | コードと実際の設定のズレ | 6 |
-| destroy | Terraformで作ったものを消す | 6 |
-| 監査 | 証拠を使って、ルールが守られているか確かめること | 7 |
+**Contact:** [LinkedIn](https://linkedin.com/in/bruce-weygandt) · bruce.weyg@gmail.com
